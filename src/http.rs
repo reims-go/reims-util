@@ -595,6 +595,7 @@ mod tests {
             while requests.len() < 4 {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        stream.set_nonblocking(false)?;
                         let range = read_request(&stream)?;
                         requests.insert(range, stream);
                     }
