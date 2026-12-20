@@ -16,12 +16,12 @@
 
 use crate::chunklist::{ChunkCheck, Chunklist};
 use crate::http::{self, Check, Dest, Download, Headers};
-use crate::image::{self, Data, Fs, Volume};
+use crate::image::{self, Data, Disk, Fs, Volume};
 use crate::progress::{self, Reporter};
 use crate::recovery;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use plist::Value;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -335,7 +335,9 @@ const BASE_SYSTEM: &str = "BaseSystem.dmg";
 ///
 /// Both files are downloaded straight into their places in the image, checked against their
 /// chunklists, so the package is never on disk twice; an interrupted run is continued, and an
-/// image already there is checked, and repaired if it needs it.
+/// image already there is checked, and repaired if it needs it. An image already there whose
+/// install-macos.sh is another, such as an earlier reims-util's, gets this one's in place
+/// ([`refresh_script`]), unless a VM has the image open.
 pub fn offline_installer(inst: &Installer, dir: &Path, r: &dyn Reporter) -> Result<Outputs> {
     let major = inst.version.split('.').next().unwrap_or_default();
     let v = recovery::find(major)
@@ -360,48 +362,7 @@ pub fn offline_installer(inst: &Installer, dir: &Path, r: &dyn Reporter) -> Resu
         None => Box::new(http::NoCheck),
     };
 
-    let install_files = [
-        (
-            PACKAGE.to_string(),
-            Data::Reserved {
-                name: PACKAGE,
-                len: inst.size,
-            },
-        ),
-        (
-            "install-macos.sh".to_string(),
-            Data::Bytes(install_script(inst).into_bytes()),
-        ),
-    ];
-    let recovery_files = [
-        (
-            format!("com.apple.recovery.boot/{BASE_SYSTEM}"),
-            Data::Reserved {
-                name: BASE_SYSTEM,
-                len: rec.size(),
-            },
-        ),
-        (
-            "com.apple.recovery.boot/BaseSystem.chunklist".to_string(),
-            Data::Bytes(rec.chunklist.clone()),
-        ),
-    ];
-    // The package's volume first, so its place stays where it is when Apple's recovery image
-    // changes size between runs.
-    let disk = image::data_disk(&[
-        Volume {
-            fs: Fs::HfsPlus,
-            label: "Installer",
-            name: "macOS Installer",
-            files: &install_files,
-        },
-        Volume {
-            fs: Fs::Fat32,
-            label: "RECOVERY",
-            name: "macOS Recovery",
-            files: &recovery_files,
-        },
-    ])?;
+    let disk = image_layout(inst, &install_script(inst), rec.size(), &rec.chunklist)?;
     let (Some(pkg_at), Some(dmg_at)) = (disk.place(PACKAGE), disk.place(BASE_SYSTEM)) else {
         bail!("the image has no place for its files");
     };
@@ -423,6 +384,42 @@ pub fn offline_installer(inst: &Installer, dir: &Path, r: &dyn Reporter) -> Resu
                 .as_deref()
                 .is_none_or(|d| check_toc(&mut f, pkg_at, d).is_ok());
         if package {
+            // The script an earlier reims-util wrote is replaced with this one's.
+            drop(f);
+            let script_at = pkg_at + inst.size.next_multiple_of(image::hfsplus::BLOCK);
+            match refresh_script(&path, &disk, script_at)? {
+                Refresh::Same => {}
+                Refresh::Replaced => {
+                    // Checked again as it was before the write.
+                    let mut f = File::open(&path)?;
+                    ensure!(
+                        holds(&mut f, pkg_at, inst.size, pkg_check.as_mut(), r)?
+                            && inst
+                                .digest
+                                .as_deref()
+                                .is_none_or(|d| check_toc(&mut f, pkg_at, d).is_ok()),
+                        "{}'s installer does not check out after its install-macos.sh was \
+                         replaced",
+                        path.display()
+                    );
+                    r.note(&format!(
+                        "Replaced {}'s install-macos.sh with this reims-util's",
+                        path.display()
+                    ));
+                }
+                Refresh::InUse => r.note(&format!(
+                    "{} is open in a VM, so its install-macos.sh, which may be an earlier \
+                     reims-util's, stays as it is: run this again once no VM has it, or give the \
+                     volume to install onto after the script's path",
+                    path.display()
+                )),
+                Refresh::OtherLayout => r.note(&format!(
+                    "{}'s Installer volume is not where this reims-util puts it, so its \
+                     install-macos.sh stays as it is",
+                    path.display()
+                )),
+            }
+            let mut f = File::open(&path).with_context(|| format!("open {}", path.display()))?;
             if f.metadata()?.len() == disk.size
                 && holds(&mut f, dmg_at, rec.size(), &mut rec_check, r)?
             {
@@ -567,8 +564,158 @@ fn copy_range(src: &mut File, from: u64, dst: &mut File, to: u64, len: u64) -> R
     Ok(())
 }
 
+/// An offline installer image's layout: the package and `script` on the HFS Plus `Installer`
+/// volume, and a recovery image of `rec_size` bytes and its `chunklist` on the FAT32 `RECOVERY`
+/// volume.
+fn image_layout(inst: &Installer, script: &str, rec_size: u64, chunklist: &[u8]) -> Result<Disk> {
+    let install_files = [
+        (
+            PACKAGE.to_string(),
+            Data::Reserved {
+                name: PACKAGE,
+                len: inst.size,
+            },
+        ),
+        (
+            "install-macos.sh".to_string(),
+            Data::Bytes(script.as_bytes().to_vec()),
+        ),
+    ];
+    let recovery_files = [
+        (
+            format!("com.apple.recovery.boot/{BASE_SYSTEM}"),
+            Data::Reserved {
+                name: BASE_SYSTEM,
+                len: rec_size,
+            },
+        ),
+        (
+            "com.apple.recovery.boot/BaseSystem.chunklist".to_string(),
+            Data::Bytes(chunklist.to_vec()),
+        ),
+    ];
+    // The package's volume first, so its place stays where it is when Apple's recovery image
+    // changes size between runs.
+    image::data_disk(&[
+        Volume {
+            fs: Fs::HfsPlus,
+            label: "Installer",
+            name: "macOS Installer",
+            files: &install_files,
+        },
+        Volume {
+            fs: Fs::Fat32,
+            label: "RECOVERY",
+            name: "macOS Recovery",
+            files: &recovery_files,
+        },
+    ])
+}
+
+/// What [`refresh_script`] found in a kept offline image, and did to it.
+#[derive(Debug, PartialEq)]
+enum Refresh {
+    /// It holds the script already, and was not written.
+    Same,
+    /// It held another script, and now holds this one.
+    Replaced,
+    /// A VM has it open, so it was not written.
+    InUse,
+    /// Its Installer volume is not the one the layout makes, so it was not written.
+    OtherLayout,
+}
+
+/// Gives the offline image at `path` the install-macos.sh `disk` lays out at `script_at`, where
+/// it holds another, such as an earlier reims-util's. The script follows the package on the
+/// Installer volume, and any script up to 128 KiB gives that volume the same size, so the image
+/// keeps its layout: the Installer volume's structures and the script are written again in
+/// place, as `disk` lays them out, and nothing else is (the package, the partition table and
+/// the RECOVERY volume stay as they are). It writes only where the image's first partition is
+/// the Installer volume `disk` makes, never while a VM has the image open, and reads the
+/// script back after the write.
+fn refresh_script(path: &Path, disk: &Disk, script_at: u64) -> Result<Refresh> {
+    let want = disk
+        .bytes_at(script_at)
+        .context("the layout has no script after the package")?;
+    let (first, last) = disk
+        .partition(0)
+        .context("the layout has no first partition")?;
+    let read = |f: &mut File, at: u64, len: usize| -> Result<Vec<u8>> {
+        let mut b = vec![0u8; len];
+        f.seek(SeekFrom::Start(at))?;
+        f.read_exact(&mut b)?;
+        Ok(b)
+    };
+    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let entries = read(&mut f, 2 * image::gpt::SECTOR, 128)?;
+    if image::gpt::sectors_of(&entries, 0) != Some((first, last)) {
+        return Ok(Refresh::OtherLayout);
+    }
+    if read(&mut f, script_at, want.len())? == want {
+        return Ok(Refresh::Same);
+    }
+    drop(f);
+    let Some(mut f) = open_exclusive(path)? else {
+        return Ok(Refresh::InUse);
+    };
+    let sector = image::gpt::SECTOR;
+    disk.write_within(&mut f, first * sector, (last + 1) * sector)?;
+    f.sync_all()?;
+    ensure!(
+        read(&mut f, script_at, want.len())? == want,
+        "{}'s install-macos.sh does not read back as written",
+        path.display()
+    );
+    Ok(Refresh::Replaced)
+}
+
+/// Opens the image at `path` to write, held against QEMU until the file is closed, or None
+/// where a QEMU (a VM) has it open. QEMU takes file locks on bytes of an image it opens (bytes
+/// 100 to 299, with open file description locks: its block/file-posix.c), so a write lock over
+/// the whole file is refused while one has the image, and keeps one from opening it until this
+/// file is closed.
+#[cfg(unix)]
+fn open_exclusive(path: &Path) -> Result<Option<File>> {
+    use rustix::fs::{FlockOperation, fcntl_lock};
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open {} to write", path.display()))?;
+    match fcntl_lock(&f, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(f)),
+        Err(e) if e == rustix::io::Errno::AGAIN || e == rustix::io::Errno::ACCESS => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("lock {}", path.display())),
+    }
+}
+
+/// Opens the image at `path` to write, shared with no other process until the file is closed,
+/// or None where a QEMU (a VM) has it open: QEMU opens images sharing reading and writing (its
+/// block/file-win32.c), so an open that shares neither is refused while it has the image.
+#[cfg(windows)]
+fn open_exclusive(path: &Path) -> Result<Option<File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // ERROR_SHARING_VIOLATION.
+    const SHARING_VIOLATION: i32 = 32;
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+    {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("open {} to write", path.display())),
+    }
+}
+
 /// The script on an installer image that installs its macOS from Recovery's Terminal.
 fn install_script(inst: &Installer) -> String {
+    install_script_over(inst, "/Volumes")
+}
+
+/// [`install_script`], finding volumes in `volumes`, where macOS mounts them in /Volumes.
+fn install_script_over(inst: &Installer, volumes: &str) -> String {
     format!(
         r#"#!/bin/sh
 # Installs {label} from the InstallAssistant.pkg beside this script, with no
@@ -578,31 +725,102 @@ fn install_script(inst: &Installer) -> String {
 #   {command}
 #
 # It installs onto the volume named Macintosh HD, or else Untitled (Disk Utility's name for
-# it); for another, give its path after the script's.
+# it), or else the one empty volume it can write to; for another, give its path after the
+# script's. It never installs onto a link to / (Recovery's own system), this installer's own
+# volumes or a read-only volume. Where it finds no volume, or several empty ones, it lists
+# what /Volumes holds and installs nothing.
 #
 # It installs the package's Install macOS app onto that volume, then runs the app's
 # startosinstall, which restarts the VM into the installer.
 
 set -e
-# This script's directory, without dirname, which the Recovery of macOS 11 and 12 lacks.
+# This script's directory, without dirname, which the Recovery of macOS 11 and 12 lacks, with
+# its links resolved, as the volumes' are below.
 case $0 in
     */*) here=${{0%/*}} ;;
     *) here=. ;;
 esac
-here=$(cd "$here" && pwd)
+here=$(cd -P "$here" && pwd -P)
+volumes='{volumes}'
+
+# Why $1 is no volume to install onto, or nothing where it is one: a link, such as one to /,
+# Recovery's own system, which is read-only; this installer's own volumes; or a read-only
+# volume. Recovery runs this as root, and test -w asks access(2), which says no to root as well
+# on a read-only volume.
+why_not() {{
+    real=$(cd -P "$1" 2>/dev/null && pwd -P) || real=
+    if [ -L "$1" ] && [ "$real" = / ]; then
+        echo "a link to /, Recovery's own system"
+    elif [ -L "$1" ]; then
+        echo "a link to ${{real:-nothing}}, not a volume"
+    elif [ -z "$real" ]; then
+        echo "not a folder"
+    elif [ "$real" = / ]; then
+        echo "Recovery's own system"
+    elif [ "$real" = "$here" ]; then
+        echo "this installer's own volume"
+    elif [ -d "$1/com.apple.recovery.boot" ]; then
+        echo "the installer's Recovery volume"
+    elif [ ! -w "$1" ]; then
+        echo "read-only"
+    fi
+}}
+
+# Whether the volume $1 holds only hidden files, as one Disk Utility has just erased does.
+empty() {{
+    for f in "$1"/*; do
+        if [ -e "$f" ] || [ -L "$f" ]; then return 1; fi
+    done
+    return 0
+}}
+
+# Says why there is no volume to install onto ($1) and what /Volumes holds, then stops,
+# before anything is installed.
+refuse() {{
+    echo "$1" >&2
+    echo "In $volumes:" >&2
+    for v in "$volumes"/*; do
+        if [ -e "$v" ] || [ -L "$v" ]; then
+            why=$(why_not "$v")
+            if [ -z "$why" ] && empty "$v"; then
+                why="empty; to install onto it, run: sh $0 \"$v\""
+            elif [ -z "$why" ]; then
+                why="not empty; to install onto it anyway, run: sh $0 \"$v\""
+            fi
+            printf '  %s: %s\n' "${{v##*/}}" "$why" >&2
+        fi
+    done
+    echo "To install onto a volume, give its path after the script's: sh $0 \"$volumes/NAME\"" >&2
+    exit 1
+}}
+
 target=${{1:-}}
-if [ -z "$target" ]; then
+if [ -n "$target" ]; then
+    if [ "$target" != / ]; then target=${{target%/}}; fi
+    why=$(why_not "$target")
+    if [ -n "$why" ]; then refuse "Not installing onto $target: $why."; fi
+else
     # Disk Utility names an erased disk Untitled unless told otherwise.
-    for v in "/Volumes/Macintosh HD" "/Volumes/Untitled"; do
-        if [ -d "$v" ]; then target=$v; break; fi
+    for v in "$volumes/Macintosh HD" "$volumes/Untitled"; do
+        if [ -d "$v" ] && [ -z "$(why_not "$v")" ]; then target=$v; break; fi
     done
 fi
-target=${{target%/}}
-if [ -z "$target" ] || [ ! -d "$target" ]; then
-    echo "There is no ${{target:-/Volumes/Macintosh HD}}: erase the VM's disk in Disk Utility" >&2
-    echo "first, or give the volume to install onto. These are mounted:" >&2
-    ls /Volumes >&2
-    exit 1
+if [ -z "$target" ]; then
+    # Neither, as where the disk was erased under another name or Untitled is a link to /: the
+    # one empty volume to install onto. A volume with files, such as the Data volume of a
+    # macOS already there, is taken only when given.
+    n=0
+    for v in "$volumes"/*; do
+        if [ -d "$v" ] && [ -z "$(why_not "$v")" ] && empty "$v"; then
+            n=$((n + 1))
+            target=$v
+        fi
+    done
+    if [ "$n" = 0 ]; then
+        refuse "There is no volume to install onto: erase the VM's disk in Disk Utility (APFS) first."
+    elif [ "$n" != 1 ]; then
+        refuse "There are $n empty volumes to install onto: give the one to install onto."
+    fi
 fi
 
 # The package's postinstall script copies the package into the app as $3Applications/...,
@@ -763,7 +981,7 @@ mod tests {
             digest: None,
         };
         // The tools the script and the fake installer run, and no others.
-        let tools = ["mkdir", "ln", "rm", "chmod", "cp", "ls", "cat"];
+        let tools = ["mkdir", "ln", "rm", "chmod", "cp", "cat"];
         let tool = |t: &str| {
             ["/bin", "/usr/bin"]
                 .iter()
@@ -844,6 +1062,509 @@ exit 1
             );
             assert!(!link_left, "{case}");
         }
+    }
+
+    /// Puts `tools` in `bin`, each running the system's tool only on absolute paths inside `root`
+    /// once links are resolved, so a script that follows a link to / fails there instead of
+    /// writing to the host's own folders.
+    fn guarded_tools(bin: &Path, root: &Path, tools: &[&str]) {
+        use std::os::unix::fs::PermissionsExt;
+        for t in tools {
+            let real = ["/bin", "/usr/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(t))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| panic!("no {t}"));
+            let guard = format!(
+                r#"#!/bin/sh
+for a do
+    case $a in
+    /*)
+        d=$a
+        while [ -n "$d" ] && [ ! -d "$d" ]; do d=${{d%/*}}; done
+        r=$(cd -P "${{d:-/}}" && pwd -P)
+        case $r/ in
+        '{root}'/*) ;;
+        *) echo "{t}: $a is outside the test's folder" >&2; exit 1 ;;
+        esac
+        ;;
+    esac
+done
+exec '{real}' "$@"
+"#,
+                root = root.display(),
+                real = real.display(),
+            );
+            std::fs::write(bin.join(t), guard).unwrap();
+            std::fs::set_permissions(bin.join(t), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// The volume the script installs onto with none given, and the ones it refuses, given or
+    /// not. It never takes a link to / (here, Untitled), this installer's own volumes or a
+    /// read-only volume. With neither Macintosh HD nor Untitled to install onto, it takes the one
+    /// empty volume it can write to; where there is none, or more than one, or the volume given
+    /// is not one, it says what /Volumes holds, with the command for each volume it can write
+    /// to, and installs nothing.
+    #[test]
+    fn install_script_picks_a_volume_it_can_install_onto() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        #[derive(Clone, Copy, PartialEq)]
+        enum V {
+            Empty,
+            Full,
+            ReadOnly,
+            ToRoot,
+        }
+        let i = Installer {
+            product: "142-28081".into(),
+            title: "macOS Tahoe".into(),
+            version: "26.7.1".into(),
+            build: "25G241".into(),
+            posted: "2026-09-28".into(),
+            size: 0,
+            url: String::new(),
+            integrity_url: None,
+            digest: None,
+        };
+        let none = "There is no volume to install onto: erase the VM's disk in Disk Utility (APFS) \
+                    first.";
+        let to_root = "  Untitled: a link to /, Recovery's own system";
+        // What it is; what /Volumes holds beside Installer and RECOVERY; the volume given; the
+        // volume it installs onto, or none where it refuses; and what it says where it refuses.
+        // {script} and {volumes} stand for the script's path and the folder of volumes.
+        #[allow(clippy::type_complexity)]
+        let cases: &[(&str, &[(&str, V)], Option<&str>, Option<&str>, &[&str])] = &[
+            (
+                "the disk erased under another name",
+                &[("Mac", V::Empty)],
+                None,
+                Some("Mac"),
+                &[],
+            ),
+            (
+                "Untitled a link to /",
+                &[("Untitled", V::ToRoot), ("Mac", V::Empty)],
+                None,
+                Some("Mac"),
+                &[],
+            ),
+            (
+                "Macintosh HD before any other",
+                &[
+                    ("Untitled", V::ToRoot),
+                    ("Macintosh HD", V::Full),
+                    ("Mac", V::Empty),
+                ],
+                None,
+                Some("Macintosh HD"),
+                &[],
+            ),
+            (
+                "two empty volumes",
+                &[("Untitled", V::ToRoot), ("A", V::Empty), ("B", V::Empty)],
+                None,
+                None,
+                &[
+                    "There are 2 empty volumes to install onto: give the one to install onto.",
+                    "  A: empty; to install onto it, run: sh {script} \"{volumes}/A\"",
+                    "  B: empty; to install onto it, run: sh {script} \"{volumes}/B\"",
+                    to_root,
+                ],
+            ),
+            (
+                "no volume",
+                &[("Untitled", V::ToRoot)],
+                None,
+                None,
+                &[
+                    none,
+                    "In {volumes}:",
+                    "  Installer: this installer's own volume",
+                    "  RECOVERY: the installer's Recovery volume",
+                    to_root,
+                    "To install onto a volume, give its path after the script's: sh {script} \
+                     \"{volumes}/NAME\"",
+                ],
+            ),
+            (
+                "a kept system",
+                &[
+                    ("Macintosh HD", V::ReadOnly),
+                    ("Macintosh HD - Data", V::Full),
+                ],
+                None,
+                None,
+                &[
+                    none,
+                    "  Macintosh HD: read-only",
+                    "  Macintosh HD - Data: not empty; to install onto it anyway, run: \
+                     sh {script} \"{volumes}/Macintosh HD - Data\"",
+                ],
+            ),
+            (
+                "a link to / given",
+                &[("Untitled", V::ToRoot), ("Mac", V::Empty)],
+                Some("{volumes}/Untitled"),
+                None,
+                &["Not installing onto {volumes}/Untitled: a link to /, Recovery's own system."],
+            ),
+            (
+                "/ given",
+                &[("Mac", V::Empty)],
+                Some("/"),
+                None,
+                &["Not installing onto /: Recovery's own system."],
+            ),
+            (
+                "a read-only volume given",
+                &[("Mac", V::ReadOnly)],
+                Some("{volumes}/Mac/"),
+                None,
+                &["Not installing onto {volumes}/Mac: read-only."],
+            ),
+        ];
+        // Each case's installer: it notes that it ran, refuses a target outside the test's
+        // folder, and places the app with the package in it, as 26's does.
+        let installer = |root: &Path| {
+            format!(
+                r#"#!/bin/sh
+pkg=$2 target=$4
+: > '{root}/ran'
+case $(cd -P "$target" && pwd -P)/ in
+'{root}'/*) ;;
+*) echo "installer: $target is outside the test's folder" >&2; exit 1 ;;
+esac
+app="$target/Applications/Install macOS Tahoe.app"
+ss="${{target}}Applications/Install macOS Tahoe.app/Contents/SharedSupport"
+mkdir -p "$app/Contents/Resources" "$ss"
+printf '#!/bin/sh\necho "$@" > "%s/started"\n' "$target" > "$app/Contents/Resources/startosinstall"
+chmod 755 "$app/Contents/Resources/startosinstall"
+cp "$pkg" "$ss/SharedSupport.dmg"
+"#,
+                root = root.display()
+            )
+        };
+        let tmp = |n: usize| {
+            let t = std::env::temp_dir().join(format!(
+                "reims-util-test-volumes-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&t);
+            std::fs::create_dir_all(&t).unwrap();
+            std::fs::canonicalize(&t).unwrap()
+        };
+        // Root writes to a read-only folder of its own, so it runs no read-only case.
+        let probe = tmp(cases.len());
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let root_user = std::fs::write(probe.join("f"), "").is_ok();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&probe).unwrap();
+        let mut failed = Vec::new();
+        for (n, &(what, vols, given, want, says)) in cases.iter().enumerate() {
+            if root_user && vols.iter().any(|&(_, k)| k == V::ReadOnly) {
+                eprintln!("{what}: not run, as root writes to read-only folders");
+                continue;
+            }
+            let root = tmp(n);
+            let (bin, volumes) = (root.join("bin"), root.join("Volumes"));
+            let here = volumes.join("Installer");
+            let recovery = volumes.join("RECOVERY/com.apple.recovery.boot");
+            for d in [&bin, &here, &recovery] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            std::fs::write(recovery.join("BaseSystem.dmg"), "").unwrap();
+            guarded_tools(&bin, &root, &["mkdir", "ln", "rm", "chmod", "cp"]);
+            std::fs::write(bin.join("installer"), installer(&root)).unwrap();
+            std::fs::set_permissions(
+                bin.join("installer"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            let script = here.join("install-macos.sh");
+            let vol_dir = volumes.display().to_string();
+            std::fs::write(&script, install_script_over(&i, &vol_dir)).unwrap();
+            std::fs::write(here.join(PACKAGE), "the package").unwrap();
+            for &(name, kind) in vols {
+                let v = volumes.join(name);
+                match kind {
+                    V::ToRoot => symlink("/", &v).unwrap(),
+                    _ => std::fs::create_dir(&v).unwrap(),
+                }
+                match kind {
+                    V::Full => std::fs::write(v.join("Users"), "").unwrap(),
+                    V::ReadOnly => {
+                        std::fs::set_permissions(&v, std::fs::Permissions::from_mode(0o555))
+                            .unwrap()
+                    }
+                    _ => {}
+                }
+            }
+            let fill = |s: &str| {
+                s.replace("{script}", &script.display().to_string())
+                    .replace("{volumes}", &vol_dir)
+            };
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.arg(&script);
+            if let Some(g) = given {
+                sh.arg(fill(g));
+            }
+            let out = sh
+                .env_clear()
+                .env("PATH", &bin)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            let ran = root.join("ran").exists();
+            // Every Applications folder the script made in a volume, and every link beside one.
+            let mut made = Vec::new();
+            for e in std::fs::read_dir(&volumes).unwrap() {
+                let e = e.unwrap();
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with("Applications") {
+                    made.push(name);
+                } else if !e.file_type().unwrap().is_symlink()
+                    && e.path().join("Applications").symlink_metadata().is_ok()
+                {
+                    made.push(format!("{name}/Applications"));
+                }
+            }
+            made.sort();
+            let started = want.and_then(|v| {
+                std::fs::read_to_string(volumes.join(v).join("started"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            });
+            for &(name, kind) in vols {
+                if kind == V::ReadOnly {
+                    let v = volumes.join(name);
+                    std::fs::set_permissions(&v, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+            std::fs::remove_dir_all(&root).unwrap();
+            let mut wrong = Vec::new();
+            match want {
+                Some(v) => {
+                    let target = volumes.join(v);
+                    if !out.status.success() {
+                        wrong.push("it failed".to_string());
+                    }
+                    let start = format!("--agreetolicense --volume {}", target.display());
+                    if started.as_deref() != Some(start.as_str()) {
+                        wrong.push(format!("startosinstall ran with {started:?}"));
+                    }
+                    if made != [format!("{v}/Applications")] {
+                        wrong.push(format!("it made {made:?}"));
+                    }
+                }
+                None => {
+                    if out.status.success() {
+                        wrong.push("it succeeded".to_string());
+                    }
+                    if ran {
+                        wrong.push("installer ran".to_string());
+                    }
+                    if !made.is_empty() {
+                        wrong.push(format!("it made {made:?}"));
+                    }
+                    for s in says {
+                        let line = fill(s);
+                        if !err.lines().any(|l| l == line) {
+                            wrong.push(format!("it did not say {line:?}"));
+                        }
+                    }
+                }
+            }
+            if !wrong.is_empty() {
+                failed.push(format!("{what}: {}; stderr:\n{err}", wrong.join("; ")));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// An installer of 3 MiB for the kept image tests.
+    fn small_installer() -> Installer {
+        Installer {
+            product: "142-28081".into(),
+            title: "macOS Tahoe".into(),
+            version: "26.7.1".into(),
+            build: "25G241".into(),
+            posted: "2026-09-28".into(),
+            size: 3 << 20,
+            url: String::new(),
+            integrity_url: None,
+            digest: None,
+        }
+    }
+
+    /// Writes at `path` an offline image of `i` holding `script`, as offline_installer lays it
+    /// out, its package bytes 0x5a and its recovery image a MiB of 0xa5.
+    fn kept_image(i: &Installer, script: &str, path: &Path) {
+        use std::io::Write;
+        let disk = image_layout(i, script, 1 << 20, b"a chunklist").unwrap();
+        let mut f = image::open_raw(&disk, path).unwrap();
+        for (name, byte, len) in [(PACKAGE, 0x5a, i.size), (BASE_SYSTEM, 0xa5, 1 << 20)] {
+            f.seek(SeekFrom::Start(disk.place(name).unwrap())).unwrap();
+            f.write_all(&vec![byte; len as usize]).unwrap();
+        }
+    }
+
+    /// This reims-util's layout of `i`'s image, and where it puts the script.
+    fn layout_and_script(i: &Installer) -> (Disk, u64) {
+        let disk = image_layout(i, &install_script(i), 1 << 20, b"a chunklist").unwrap();
+        let at = disk.place(PACKAGE).unwrap() + i.size.next_multiple_of(image::hfsplus::BLOCK);
+        (disk, at)
+    }
+
+    fn refresh_dir(what: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "reims-util-test-refresh-{what}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A kept image whose script an earlier reims-util wrote gets this one's in place: only the
+    /// Installer volume's structures and the script are written, the package, the partition
+    /// table and the RECOVERY volume stay byte for byte, and the volume reads as macOS would.
+    #[test]
+    fn a_kept_image_gets_this_script_in_place() {
+        let i = small_installer();
+        let dir = refresh_dir("replace");
+        let path = dir.join("kept.img");
+        kept_image(&i, "#!/bin/sh\necho an earlier script\n", &path);
+        let before = std::fs::read(&path).unwrap();
+        let (disk, script_at) = layout_and_script(&i);
+        assert_eq!(disk.size, before.len() as u64, "the same size class");
+        assert_eq!(
+            refresh_script(&path, &disk, script_at).unwrap(),
+            Refresh::Replaced
+        );
+        let after = std::fs::read(&path).unwrap();
+        let (first, last) = disk.partition(0).unwrap();
+        let (from, to) = ((first * 512) as usize, ((last + 1) * 512) as usize);
+        assert!(before[..from] == after[..from], "the table was written");
+        assert!(before[to..] == after[to..], "RECOVERY was written");
+        let files = image::hfsplus::tests::list(&after[from..to]);
+        let file = |n: &str| files.iter().find(|(f, _)| f == n).map(|(_, b)| b.clone());
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            file("install-macos.sh").unwrap(),
+            install_script(&i).as_bytes()
+        );
+        let pkg = file(PACKAGE).unwrap();
+        assert!(pkg.len() == 3 << 20 && pkg.iter().all(|&b| b == 0x5a));
+        // Once is enough: the image holds this script now.
+        assert_eq!(
+            refresh_script(&path, &disk, script_at).unwrap(),
+            Refresh::Same
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A kept image is not written where it holds this script already, or where its Installer
+    /// volume is not the one this layout makes (here, with an earlier script, one whose partition
+    /// table ends its first partition a sector early).
+    #[test]
+    fn a_kept_image_with_this_script_or_another_layout_is_not_written() {
+        use std::io::Write;
+        let i = small_installer();
+        let dir = refresh_dir("same");
+        let (disk, script_at) = layout_and_script(&i);
+        let earlier = "#!/bin/sh\necho an earlier script\n".to_string();
+        for (script, moved, want) in [
+            (install_script(&i), false, Refresh::Same),
+            (earlier, true, Refresh::OtherLayout),
+        ] {
+            let path = dir.join("kept.img");
+            kept_image(&i, &script, &path);
+            if moved {
+                // Entry 0, at sector 2, holds the partition's last sector at 40.
+                let (_, last) = disk.partition(0).unwrap();
+                let mut f = OpenOptions::new().write(true).open(&path).unwrap();
+                f.seek(SeekFrom::Start(2 * 512 + 40)).unwrap();
+                f.write_all(&(last - 1).to_le_bytes()).unwrap();
+            }
+            let before = std::fs::read(&path).unwrap();
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            assert_eq!(refresh_script(&path, &disk, script_at).unwrap(), want);
+            assert!(
+                std::fs::read(&path).unwrap() == before,
+                "{want:?}: it was written"
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().modified().unwrap(),
+                modified,
+                "{want:?}"
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The other process of `a_kept_image_a_vm_has_open_keeps_its_script`: with
+    /// REIMS_UTIL_TEST_LOCK naming a file, it holds a read lock on it, as a VM's QEMU holds
+    /// locks on its images, until its stdin closes. Otherwise it does nothing.
+    #[test]
+    fn hold_a_lock_as_a_vm_does() {
+        let Some(path) = std::env::var_os("REIMS_UTIL_TEST_LOCK") else {
+            return;
+        };
+        let f = File::open(path).unwrap();
+        rustix::fs::fcntl_lock(&f, rustix::fs::FlockOperation::NonBlockingLockShared).unwrap();
+        println!("REIMS_UTIL_TEST_LOCKED");
+        let mut b = [0u8; 1];
+        while std::io::stdin().read(&mut b).unwrap_or(0) > 0 {}
+    }
+
+    /// A kept image another process holds a lock on, as a VM's QEMU does, keeps its script, and
+    /// gets this one once the lock is gone.
+    #[test]
+    fn a_kept_image_a_vm_has_open_keeps_its_script() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        let i = small_installer();
+        let dir = refresh_dir("locked");
+        let path = dir.join("kept.img");
+        kept_image(&i, "#!/bin/sh\necho an earlier script\n", &path);
+        let before = std::fs::read(&path).unwrap();
+        let (disk, script_at) = layout_and_script(&i);
+        let mut vm = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "installer::tests::hold_a_lock_as_a_vm_does",
+                "--nocapture",
+            ])
+            .env("REIMS_UTIL_TEST_LOCK", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(vm.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("REIMS_UTIL_TEST_LOCKED") {
+            line.clear();
+            assert!(
+                out.read_line(&mut line).unwrap() > 0,
+                "the lock was not taken"
+            );
+        }
+        let held = refresh_script(&path, &disk, script_at).unwrap();
+        drop(vm.stdin.take());
+        assert!(vm.wait().unwrap().success());
+        assert_eq!(held, Refresh::InUse);
+        assert!(
+            std::fs::read(&path).unwrap() == before,
+            "it was written while locked"
+        );
+        assert_eq!(
+            refresh_script(&path, &disk, script_at).unwrap(),
+            Refresh::Replaced
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

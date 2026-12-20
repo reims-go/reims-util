@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- reims-util's builds for Linux (x86-64 and arm64), macOS (Apple silicon) and Windows (x86-64)
+  are published as GitHub releases: a nightly each day, a pre-release deleted 7 days after it is
+  published, and a weekly each Monday, the latest release.
+- `reims-util --version` prints the version of the commit it was built from, its committer date
+  in UTC and the first 7 characters of its hash, as `2026-12-15.fbf681d`, instead of `0.1.0`. A
+  build outside a git checkout prints `unversioned`.
+- An offline installer image already there gets this reims-util's `install-macos.sh` when
+  `offline-installer` runs again and finds its package whole, so an image made before the fix
+  below gets the fixed script without a new download. Only the image's Installer volume's
+  structures and the script are written, in place (a few MiB); the package, the partition table
+  and the RECOVERY volume are not, and the package is checked again after the write. While a VM
+  has the image open (QEMU's file lock, or on Windows its open file) the image is left as it is,
+  with a note saying so.
+- The offline installer's `install-macos.sh` no longer installs onto a link to `/`: where
+  `/Volumes/Untitled` was a link to Recovery's own read-only system and the VM's disk had been
+  erased under another name, it took that link and failed. It now takes `Macintosh HD` or
+  `Untitled` only where it is a volume it can write to, and not a link, `/` or the installer's
+  own volumes; failing both, it takes the one empty volume it can write to. Where there is no
+  such volume, or several, or the volume given after the script's path is not one, it lists
+  what `/Volumes` holds, with the command that installs onto each volume it can write to, empty
+  or not, and installs nothing.
+- OpenCore images boot with `clump_size=16` in their default boot-args, now
+  `keepsyms=1 tlbto_us=0 vti=9 clump_size=16`: the guest kernel hands out pages in clumps of 16,
+  so the guest memory the host imports for its GPU comes in fewer separate runs. A
+  `--boot-args` of your own replaces the default, so add `clump_size=16` to it to keep this.
 - OpenCore images no longer preset the installer's language: macOS's installer asks which
   language to use (a VM whose NVRAM already holds one keeps it without asking), and the
   language it puts in NVRAM survives the VM's boots. `--prev-lang en-US:0` starts it in
