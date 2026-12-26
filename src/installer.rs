@@ -1086,6 +1086,7 @@ echo "norestricted $2" > "$2/flag"
     /// Puts `tools` in `bin`, each running the system's tool only on absolute paths inside `root`
     /// once links are resolved, so a script that follows a link to / fails there instead of
     /// writing to the host's own folders.
+    #[cfg(unix)]
     fn guarded_tools(bin: &Path, root: &Path, tools: &[&str]) {
         use std::os::unix::fs::PermissionsExt;
         for t in tools {
@@ -1125,6 +1126,7 @@ exec '{real}' "$@"
     /// empty volume it can write to; where there is none, or more than one, or the volume given
     /// is not one, it says what /Volumes holds, with the command for each volume it can write
     /// to, and installs nothing.
+    #[cfg(unix)]
     #[test]
     fn install_script_picks_a_volume_it_can_install_onto() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1525,18 +1527,20 @@ cp "$pkg" "$ss/SharedSupport.dmg"
     }
 
     /// The other process of `a_kept_image_a_vm_has_open_keeps_its_script`: with
-    /// REIMS_UTIL_TEST_LOCK naming a file, it holds a read lock on it, as a VM's QEMU holds
-    /// locks on its images, until its stdin closes. Otherwise it does nothing.
+    /// REIMS_UTIL_TEST_LOCK naming a file, it keeps the image open until stdin closes. On
+    /// Windows the open handle alone prevents an exclusive open. On Unix QEMU takes a lock.
     #[test]
     fn hold_a_lock_as_a_vm_does() {
         let Some(path) = std::env::var_os("REIMS_UTIL_TEST_LOCK") else {
             return;
         };
         let f = File::open(path).unwrap();
+        #[cfg(unix)]
         rustix::fs::fcntl_lock(&f, rustix::fs::FlockOperation::NonBlockingLockShared).unwrap();
         println!("REIMS_UTIL_TEST_LOCKED");
         let mut b = [0u8; 1];
         while std::io::stdin().read(&mut b).unwrap_or(0) > 0 {}
+        drop(f);
     }
 
     /// A kept image another process holds a lock on, as a VM's QEMU does, keeps its script, and
